@@ -27,7 +27,7 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
     saveBPE("tokenizer.bin", merges_a, merges_b, num_merges); // saves bpe
 
     int vocab_size = 256 + num_merges, d_model = 128, num_blocks = 3, hidden_size = 256, seq_len = 16, stops = 500; // training variables and parameters
-    float learning_rate = 0.001; // also a training variable
+    float learning_rate = 0.01f; // also a training variable
     srand(47);
 
     embedding *embed = createEmbedding(vocab_size, d_model); // time to make the model structure. no more tokenization for now
@@ -37,8 +37,9 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
     unembed.weights = newPersistentMatrix(d_model, vocab_size);
     unembed.biases = newPersistentMatrix(1, vocab_size);
     unembed.activation = linear; // doesn't matter, unembeddingForward doesnt use activation
-    unembed.weight_adam = createAdamState(unembed.weights);
-    unembed.bias_adam = createAdamState(unembed.biases  );
+    unembed.weight_adam = NULL;
+    unembed.weight_muon = createMuonState(unembed.weights);
+    unembed.bias_adam = createAdamState(unembed.biases);
 
     float scale = 1.0f / sqrtf(d_model);
     int i;
@@ -87,8 +88,10 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
         loss += Z_LAMBDA * Z * Z; // z-loss: a small electric fence around the logits
 
         loss_sum += loss;
-        if (stop % 100 == 0) {
-            printf("stop %d - avg loss (last 100): %.4f\n", stop, loss_sum / 100.0f); // prints Loss
+        if (stop % 100 == 0) { // prints Loss
+            if (stop != 0) printf("stop %d - avg loss (last 100): %.4f\n", stop, loss_sum / 100.0f);
+            else printf("stop %d - avg loss (last 100): %.4f\n", stop, loss_sum);
+
             loss_sum = 0.0f;
         }
 
@@ -100,7 +103,7 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
         matrix *net_out_grad = backward(&unembed, net_out, output_grad, learning_rate, unembed_preact); // this
         freeMatrix(unembed_preact); // frees matrix :face_holding_back_tears:
 
-        matrix *current_grad = net_out_grad; // do the propogation // fnuyy line nuber
+        matrix *current_grad = net_out_grad; // do the propogation
         for (int j = net->num_blocks - 1; j >= 0; j--) {
             matrix *next_grad = transformerBackward(net->blocks[j], caches[j], current_grad, learning_rate);
             clipGradients(next_grad, 1.0f); // Clip internal gradients because i didnt think of implementing global clipping and now i have to either do local or rewrite everything smh

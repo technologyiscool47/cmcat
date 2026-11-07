@@ -68,8 +68,13 @@ void initArena() { // function to initialize an arena
 void *arenaAlloc(size_t size) { // allocating arena function
     size = (size + 7) & ~((size_t)7); // Align to 8 bytes for floats
 
-    if (arena_current->offset + size > arena_current->size) { // if the current chunk doesn't have enough space, allocate a new one
-        size_t new_chunk_size = ARENA_CHUNK_SIZE; // sets the new chunk size
+    while (arena_current->offset + size > arena_current->size) { // while the current chunk doesn't have enough space
+        if (arena_current->next != NULL) { // a chunk from an earlier step already exists, reuse it
+            arena_current = arena_current->next; // hop to it. its offset is 0 because resetArena zeroed it
+            continue; // recheck if his chunk might still be too small for this allocation
+        }
+
+        size_t new_chunk_size = ARENA_CHUNK_SIZE; // make a new chunk
         if (size > new_chunk_size) new_chunk_size = size; // Handle massive matrices
 
         ArenaChunk *new_chunk = malloc(sizeof(ArenaChunk)); // allocates a new chunk
@@ -78,7 +83,7 @@ void *arenaAlloc(size_t size) { // allocating arena function
         new_chunk->size = new_chunk_size; // sets the size
         new_chunk->next = NULL; // null
 
-        arena_current->next = new_chunk; // sets the next to the new chunk
+        arena_current->next = new_chunk; // append at the tail
         arena_current = new_chunk; // sets the current chunk to the new chunk
     }
 
@@ -343,6 +348,87 @@ void adamUpdate(matrix *weights, matrix *grads, adam_state *state, float lr) { /
     }
 }
 
+typedef struct { // muon optimizer!!! adam on crack
+    matrix *m; // momentum EMA buffer, same shape as W
+    int t; // step counter (bias correction)
+} muon_state;
+
+muon_state *createMuonState(matrix *weights) { // allocates ans sets muon state things
+    muon_state *s = malloc(sizeof(muon_state));
+    s->m = newPersistentMatrix(weights->rows, weights->columns);
+    s->t = 0;
+    return s;
+}
+
+matrix *newtonSchulz5(matrix *G) { // 5 step newton schulz, pushes singular values towards 1
+    int rows = G->rows, cols = G->columns;
+
+    // Frobenius-normalize so the iteration is numerically stable
+    float norm_sq = 0.0f;
+    for (int i = 0; i < rows * cols; i++) norm_sq += G->data[i] * G->data[i];
+    float norm = sqrtf(norm_sq) + 1e-8f;
+
+    // Work with a WIDE matrix (rows <= cols) so the Gram matrix is the small one.
+    int transposed = (rows > cols);
+    matrix *X;
+    if (transposed) {
+        X = transposeMatrix(G); // (cols, rows), now wide
+        for (int i = 0; i < X->rows * X->columns; i++) X->data[i] /= norm;
+    } else {
+        X = newMatrix(rows, cols);
+        for (int i = 0; i < rows * cols; i++) X->data[i] = G->data[i] / norm;
+    }
+    int r = X->rows, c = X->columns; // r <= c
+
+    const float a = 3.4445f, b = -4.7750f, cc = 2.0315f;
+    for (int it = 0; it < 5; it++) {
+        matrix *Xt = transposeMatrix(X); // (c, r)
+        matrix *A  = multiplyMatrix(X, Xt); // (r, r) -- X @ X^T
+        matrix *AA = multiplyMatrix(A, A); // (r, r)
+        matrix *B  = newMatrix(r, r);
+        for (int i = 0; i < r * r; i++) B->data[i] = b * A->data[i] + cc * AA->data[i];
+        matrix *BX = multiplyMatrix(B, X); // (r, c)
+        for (int i = 0; i < r * c; i++) X->data[i] = a * X->data[i] + BX->data[i];
+        // Xt, A, AA, B, BX are arena, no free needed
+    }
+
+    if (transposed) X = transposeMatrix(X); // back to G's original shape
+    return X; // returns
+}
+
+void muonUpdate(matrix *weights, matrix *grads, muon_state *st, float lr) { // muon update
+    int n = weights->rows * weights->columns;
+
+    float gnorm_sq = 0.0f;
+    for (int i = 0; i < n; i++) gnorm_sq += grads->data[i] * grads->data[i];
+    if (gnorm_sq < 1e-12f) return; // don't orthogonalize noise
+
+    st->t++; // increase time
+    const float beta = 0.95f;
+    float bias = 1.0f - powf(beta, st->t); // momentum bias correction
+
+    // m = beta * m + (1 - beta) * g
+    for (int i = 0; i < n; i++) {
+        st->m->data[i] = beta * st->m->data[i] + (1.0f - beta) * grads->data[i];
+    }
+
+    // m_hat = m / (1 - beta^t)
+    matrix *m_hat = newMatrix(weights->rows, weights->columns);
+    for (int i = 0; i < n; i++) m_hat->data[i] = st->m->data[i] / bias;
+
+    matrix *U = newtonSchulz5(m_hat); // Orthogonalize
+
+    // Shape scaling. If your loss barely moves, raise this, if it explodes, lower it.
+    float d_in  = (float)weights->rows;
+    float d_out = (float)weights->columns;
+    float shape_scale = (d_out > d_in) ? sqrtf(d_out / d_in) : 1.0f;
+
+    // W -= lr * shape_scale * U
+    for (int i = 0; i < n; i++) {
+        weights->data[i] -= lr * shape_scale * U->data[i];
+    }
+}
+
 typedef struct {
     matrix *K; // Persistent cache for K
     matrix *V; // Persistent cache for V
@@ -366,6 +452,7 @@ typedef struct { // new struct
     float (*activation)(float); // activation
     adam_state *weight_adam; // adam weight
     adam_state *bias_adam; // adam bias
+    muon_state *weight_muon; // if non-NULL, Muon is used for the weights
 } layer;
 
 matrix *unpackWeights(uint8_t *packed_weights, float scale, int rows, int cols) { // unpacks packed weights
@@ -496,8 +583,11 @@ matrix *backward(layer *l, matrix *input, matrix *output_grad, float learning_ra
     matrix *input_t = transposeMatrix(input); // computes weight gradients
     matrix *weight_grad = multiplyMatrix(input_t, activation_grad); // computes weight gradients
 
-    // update weights
-    adamUpdate(l->weights, weight_grad, l->weight_adam, learning_rate);
+    if (l->weight_muon != NULL) { // update weights
+        muonUpdate(l->weights, weight_grad, l->weight_muon, learning_rate);
+    } else {
+        adamUpdate(l->weights, weight_grad, l->weight_adam, learning_rate);
+    }
 
     // Update biases
     matrix *bias_grad = newMatrix(1, activation_grad->columns); // (we need a temporary matrix for the bias gradient)
@@ -812,8 +902,8 @@ void softmax(matrix *m) { // soft max function. takes a matrix
     }
 }
 
-void applyRoPE(matrix *x, int seq_len, int d_model, int is_backward, int start_pos) { // apply rotary positional encoding
-    int head_dim = d_model / NUM_HEADS; // head dimensions
+void applyRoPE(matrix *x, int seq_len, int d_model, int is_backward, int start_pos, int num_heads) { // apply rotary positional encoding
+    int head_dim = d_model / num_heads; // head dimensions
     int half = head_dim / 2; // half of head dimensions
 
     float freqs[half];
@@ -822,7 +912,7 @@ void applyRoPE(matrix *x, int seq_len, int d_model, int is_backward, int start_p
 
     for (int m = 0; m < seq_len; m++) { // loops
         int current_pos = m + start_pos; // absolute position
-        for (int h = 0; h < NUM_HEADS; h++) { // loops
+        for (int h = 0; h < num_heads; h++) { // loops
             int offset = h * head_dim; // sets the offset to loop 2 by head dimensiions
 
             for (int i = 0; i < half; i++) { // loops through the half
@@ -858,8 +948,8 @@ matrix *attention(matrix *queries, matrix *keys, matrix *values) { // Multi-Head
     qkNormInPlace(queries, NUM_HEADS); // qk-norm, bound the attention logits at the source
     qkNormInPlace(keys, NUM_KV_GROUPS);
 
-    applyRoPE(queries, seq_len, d_model, 0, 0);
-    applyRoPE(keys, seq_len, kv_dim, 0, 0); // kv
+    applyRoPE(queries, seq_len, d_model, 0, 0, NUM_HEADS);
+    applyRoPE(keys, seq_len, kv_dim, 0, 0, NUM_KV_GROUPS); // kv
 
     matrix *final_output = newMatrix(seq_len, d_model); // final output matrix
 
@@ -996,16 +1086,20 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size, float
     block->wo.biases = newPersistentMatrix(1, input_size);
     block->wo.activation = linear;
 
-    block->wq.weight_adam = createAdamState(block->wq.weights); // adam state stuffs
+    block->wq.weight_adam = NULL; // state stuffs
+    block->wq.weight_muon = createMuonState(block->wq.weights);
     block->wq.bias_adam = createAdamState(block->wq.biases);
 
-    block->wk.weight_adam = createAdamState(block->wk.weights);
+    block->wk.weight_adam = NULL;
+    block->wk.weight_muon = createMuonState(block->wk.weights);
     block->wk.bias_adam = createAdamState(block->wk.biases);
 
-    block->wv.weight_adam = createAdamState(block->wv.weights);
+    block->wv.weight_adam = NULL;
+    block->wv.weight_muon = createMuonState(block->wv.weights);
     block->wv.bias_adam = createAdamState(block->wv.biases);
 
-    block->wo.weight_adam = createAdamState(block->wo.weights);
+    block->wo.weight_adam = NULL;
+    block->wo.weight_muon = createMuonState(block->wo.weights);
     block->wo.bias_adam = createAdamState(block->wo.biases);
 
     // Randomize the projection weights
@@ -1032,14 +1126,13 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size, float
     block->wv.unpacked_weights = unpackWeights(block->wv.packed_weights, block->wv.scale, block->wv.weights->rows, block->wv.weights->columns);
     quantizeAndPack(block->wo.weights, &block->wo.packed_weights, &block->wo.scale);
     block->wo.unpacked_weights = unpackWeights(block->wo.packed_weights, block->wo.scale, block->wo.weights->rows, block->wo.weights->columns);
-
     // Swiglu
-
 
     block->ff_w_gate.weights = newPersistentMatrix(input_size, hidden_size); // Gate layer (input_size -> hidden_size)
     block->ff_w_gate.biases = newPersistentMatrix(1, hidden_size);
     block->ff_w_gate.activation = linear; // SiLU is applied manually later
-    block->ff_w_gate.weight_adam = createAdamState(block->ff_w_gate.weights);
+    block->ff_w_gate.weight_adam = NULL;
+    block->ff_w_gate.weight_muon = createMuonState(block->ff_w_gate.weights);
     block->ff_w_gate.bias_adam = createAdamState(block->ff_w_gate.biases);
     float scale_gate = 1.0f / sqrtf(input_size);
     for (int i = 0; i < input_size * hidden_size; i++) {
@@ -1051,7 +1144,8 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size, float
     block->ff_w_up.weights = newPersistentMatrix(input_size, hidden_size); // Up layer (input_size -> hidden_size)
     block->ff_w_up.biases = newPersistentMatrix(1, hidden_size);
     block->ff_w_up.activation = linear;
-    block->ff_w_up.weight_adam = createAdamState(block->ff_w_up.weights);
+    block->ff_w_up.weight_adam = NULL;
+    block->ff_w_up.weight_muon = createMuonState(block->ff_w_up.weights);
     block->ff_w_up.bias_adam = createAdamState(block->ff_w_up.biases);
     float scale_up = 1.0f / sqrtf(input_size);
     for (int i = 0; i < input_size * hidden_size; i++) {
@@ -1063,7 +1157,8 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size, float
     block->ff_w_down.weights = newPersistentMatrix(hidden_size, input_size); // Down layer (hidden_size -> input_size)
     block->ff_w_down.biases = newPersistentMatrix(1, input_size);
     block->ff_w_down.activation = linear;
-    block->ff_w_down.weight_adam = createAdamState(block->ff_w_down.weights);
+    block->ff_w_down.weight_adam = NULL;
+    block->ff_w_down.weight_muon = createMuonState(block->ff_w_down.weights);
     block->ff_w_down.bias_adam = createAdamState(block->ff_w_down.biases);
     float scale_down = 1.0f / sqrtf(hidden_size);
     for (int i = 0; i < hidden_size * input_size; i++) {
@@ -1097,6 +1192,11 @@ void freeLayer(layer *l) { // function to free a layer
         freePersistentMatrix(l->bias_adam->v);
         freePersistentMatrix(l->bias_adam->g_prev);
         free(l->bias_adam);
+    }
+
+    if (l->weight_muon != NULL) { // free muon momentum buffer
+        freePersistentMatrix(l->weight_muon->m);
+        free(l->weight_muon);
     }
 }
 
@@ -1243,7 +1343,7 @@ void embeddingBackward(embedding *e, int *token_ids, int seq_len, matrix *input_
 }
 
 matrix *unembeddingForward(matrix *input, layer *unembed, float *z_out) { // float unembedding forward pass
-    matrix *logits = multiplyMatrix(input, unembed->weights); // logits
+    matrix *logits = ternaryMultiplyMatrix(input, unembed->packed_weights, unembed->scale, unembed->weights->rows, unembed->weights->columns); // logits
     // Add biases
     for (int i = 0; i < logits->rows; i++) {
         for (int j = 0; j < logits->columns; j++) {
@@ -1448,8 +1548,8 @@ void attentionBackward(matrix *Q, matrix *K, matrix *V, matrix *attn_out_grad, m
     qkNormProjectorInPlace(q_g, Q, NUM_HEADS);
     qkNormProjectorInPlace(k_g, K, NUM_KV_GROUPS);
 
-    applyRoPE(q_g, seq_len, d_model, 1, 0);
-    applyRoPE(k_g, seq_len, kv_dim, 1, 0); // Keys are now kv_dim!
+    applyRoPE(q_g, seq_len, d_model, 1, 0, NUM_HEADS);
+    applyRoPE(k_g, seq_len, kv_dim, 1, 0, NUM_KV_GROUPS); // Keys are now kv_dim!
 
     *Q_grad = q_g;
     *K_grad = k_g;
@@ -1594,8 +1694,8 @@ matrix *transformerForwardStep(matrix *input, transformer_block *block, kv_cache
     qkNormInPlace(Q, NUM_HEADS);
     qkNormInPlace(K_new, NUM_KV_GROUPS);
 
-    applyRoPE(Q, 1, d_model, 0, kv->len); // Apply rope
-    applyRoPE(K_new, 1, kv_dim, 0, kv->len);
+    applyRoPE(Q, 1, d_model, 0, kv->len, NUM_HEADS); // Apply rope
+    applyRoPE(K_new, 1, kv_dim, 0, kv->len, NUM_KV_GROUPS);
 
 
     for (int c = 0; c < kv_dim; c++) { // update kv cache

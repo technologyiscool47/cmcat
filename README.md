@@ -59,10 +59,10 @@
    
    This project has:
    
-   - 1200 lines of linear algebra, a BPE tokenizer and
+   - 1600 lines of linear algebra, a BPE tokenizer and
      2 programs for running and training
    - A working transformer with attention and decent speed
-   - Soul (no clanker tin skin Claude Code agent 200$/month subscription generated code here)
+   - Soul (no clanker Claude Code agent 200$/month subscription generated code here)
    
    - WHY? -
    
@@ -79,8 +79,8 @@
    I don't have much to say against AI and LLMs as a technology. When used AS A TOOL, they
    can really be useful. However, it shouldn't replace anyone. It should help and not take.
    Is it human? No. So don't treat it like a human! Sure, it is trained on human-made data
-   but still, it is NOT human. There are cases of people actually treating ChatGPT (for
-   example) as a companion (sending it "i landed" at the end of a flight, having regular
+   but still, it is NOT human. There are people actually treating ChatGPT (for example)
+   as a companion (sending it "i landed" at the end of a flight, having regular
    conversations with it about work, people, etc. using AI on advertisements instead of
    paying a money to a human who can draw well) instead of a tool. AI shouldn't be a partner,
    it should be a hammer. It shouldn't be your therapist, it should be an axe.
@@ -91,7 +91,7 @@
    It needs your phone number? Too bad! Try chatgpt.com! It collects too much data? It's too
    flattering? Try local LLMs! Oh? You have a Xeon E5-2667 v4 and a GTX 1050? Too bad! Either
    pay with privacy or pay cash to upgrade your hardware! No money? That's where cmcat comes
-   in, it's an LLM that runs on your laptop and doesn't complain
+   in, it's an LLM that runs on your laptop and doesn't complain.
 
    [----------------------------]
    | For dessert (and legality) |
@@ -99,8 +99,8 @@
 
    - STATUS -
    
-   This is NOT COMPLETE! Sure, it trains a transformer. No, it does not run or train a 7b model yet.
-   But you've gotta respect the progress i've made in this amount of time :)
+   This is NOT COMPLETE! Sure, it trains a transformer. No, it does not run or train a 7b
+   model yet. But you've gotta respect the progress i've made in this amount of time :)
    
    - GOAL -
    
@@ -135,7 +135,7 @@
    
    AGPL v3 (changed from GPL v3 in October of 2026)
    
-   Usage in big companies
+   Usage legality
    
    If you are a giant corporation and want to implement some efficiency,
    either comply with AGPL v3 (as published by the Free Software Foundation),

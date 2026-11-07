@@ -34,11 +34,14 @@ int main() {
     unembed.weights = newPersistentMatrix(d_model, vocab_size);
     unembed.biases = newPersistentMatrix(1, vocab_size);
     unembed.activation = linear;
+    unembed.weight_muon = NULL;
 
     loadTransformerModel("model.bin", embed, net, &unembed); // loads the model
 
     unembed.packed_weights = NULL;
     unembed.unpacked_weights = NULL;
+    quantizeAndPack(unembed.weights, &unembed.packed_weights, &unembed.scale);
+
     for (int i = 0; i < net->num_blocks; i++) { // repack transformer blocks
         quantizeAndPack(net->blocks[i]->wq.weights, &net->blocks[i]->wq.packed_weights, &net->blocks[i]->wq.scale);
         quantizeAndPack(net->blocks[i]->wk.weights, &net->blocks[i]->wk.packed_weights, &net->blocks[i]->wk.scale);
@@ -120,11 +123,13 @@ int main() {
 
         }
 
+        int last_row = logits->rows - 1; // next-token prediction lives in the LAST row
+
         // Mask out untrained high bytes (128-255)
-        for (int j = 128; j < 256; j++) setVal(logits, 0, j, 0.0f);
+        for (int j = 128; j < 256; j++) setVal(logits, last_row, j, 0.0f);
         float prob_sum = 0.0f;
-        for (int j = 0; j < vocab_size; j++) prob_sum += getVal(logits, 0, j);
-        for (int j = 0; j < vocab_size; j++) setVal(logits, 0, j, getVal(logits, 0, j) / prob_sum);
+        for (int j = 0; j < vocab_size; j++) prob_sum += getVal(logits, last_row, j);
+        for (int j = 0; j < vocab_size; j++) setVal(logits, last_row, j, getVal(logits, last_row, j) / prob_sum);
 
         // Sampling
         double r = (double)rand() / RAND_MAX;
@@ -132,7 +137,7 @@ int main() {
         int best_token = 0;
 
         for (int j = 0; j < vocab_size; j++) {
-            cumulative_prob += getVal(logits, 0, j);
+            cumulative_prob += getVal(logits, last_row, j);
             if (r <= cumulative_prob) {
                 best_token = j;
                 break;

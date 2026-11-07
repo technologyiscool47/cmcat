@@ -166,6 +166,7 @@ int *tokenize(const char *text, long *out_size, int *merges_a, int *merges_b, in
     }
 
     long current_size = text_length; // set the current size to the text length
+    *out_size = current_size; // set it here too: if num_merges == 0 the loop never runs
 
     for (int i = 0; i < num_merges; i++){ // loop through merges
         long new_size; // im so sleepy
