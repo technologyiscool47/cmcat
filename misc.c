@@ -109,7 +109,7 @@ void trainBPE(const char *filename, int target_vocab_size, int *merges_a, int *m
 
         countPairs(current_tokens, current_size, counts); // count pairs
 
-        int best_a, best_b;
+        int best_a = 0, best_b = 0;
         findMostCommonPair(counts, &best_a, &best_b); // find best pair
 
         if (counts[best_a][best_b] == 0) {

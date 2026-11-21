@@ -1,0 +1,5 @@
+*.bin
+train
+run
+*test
+a.out
