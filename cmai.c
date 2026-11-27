@@ -453,7 +453,90 @@ typedef struct { // new struct
     adam_state *weight_adam; // adam weight
     adam_state *bias_adam; // adam bias
     muon_state *weight_muon; // if non-NULL, Muon is used for the weights
+    matrix *weight_grads; // gradient buffer. backward() writes it, optimizerStep() reads it
+    matrix *bias_grads; // same deal for the bias row
 } layer;
+
+void allocLayerGrads(layer *l) { // persistent gradient buffers. persistent so they survive resetArena
+    l->weight_grads = newPersistentMatrix(l->weights->rows, l->weights->columns);
+    l->bias_grads = newPersistentMatrix(1, l->biases->columns);
+}
+
+void refreshUnpacked(layer *l) { // unpacks the packing into unpacked_weights
+    if (l->packed_weights == NULL || l->unpacked_weights == NULL) return; // error
+    int total = l->weights->rows * l->weights->columns;
+
+    for (int i = 0; i < total; i++) {
+        int byte_idx = i / 4;
+        int bit_offset = 6 - ((i % 4) * 2);
+        uint8_t two_bit = (l->packed_weights[byte_idx] >> bit_offset) & 0x03;
+
+        float val = 0.0f;
+        if (two_bit == 2) val = 1.0f;
+        else if (two_bit == 0) val = -1.0f;
+
+        l->unpacked_weights->data[i] = val * l->scale;
+    }
+}
+
+void requantizeLayer(layer *l) { // requantizes the masters into the bitnet packing
+    if (l->packed_weights == NULL) return; // returns if no packed weights;
+    int total = l->weights->rows * l->weights->columns;
+
+    float abs_sum = 0.0f; // Re quantize in place (super mega faster than previously)
+    for (int i = 0; i < total; i++) {
+        abs_sum += fabsf(l->weights->data[i]);
+    }
+    l->scale = abs_sum / total;
+    float threshold = 0.5f * l->scale;
+    int packed_size = (total + 3) / 4;
+
+    for (int i = 0; i < packed_size; i++) {
+        uint8_t byte = 0;
+        for (int j = 0; j < 4; j++) {
+            int weight_idx = i * 4 + j;
+            if (weight_idx < total) {
+                float w = l->weights->data[weight_idx];
+                int two_bit = get2BitValue(w, threshold);
+                int shift = 6 - (j * 2);
+                byte |= (two_bit << shift); // oh my god
+            }
+        }
+        l->packed_weights[i] = byte; // overwrite in place
+    }
+}
+
+typedef struct { // one set of parameters the optimizer owns, plus how to treat it
+    layer *owner; // the layer these parameters live in
+    int is_bias; // 0 = the weight matrix, 1 = the bias row
+    float lr_mult; // per group learning rate multiplier
+} param_group;
+
+typedef struct { // the whole optimizer: every parameter group in the model, in one place
+    param_group *groups;
+    int count;
+    float lr; // base learning rate, set from the training loop every step
+} optimizer;
+
+void optimizerStep(optimizer *opt) { // THE update pass. dispatches every group to its optimizer. clipping, weight decay and per-group lr all plug in here later
+    for (int g = 0; g < opt->count; g++) {
+        param_group *pg = &opt->groups[g];
+        layer *l = pg->owner;
+        float lr = opt->lr * pg->lr_mult;
+
+        if (pg->is_bias) { // biases are always adopt
+            adamUpdate(l->biases, l->bias_grads, l->bias_adam, lr);
+            continue;
+        }
+
+        if (l->weight_muon != NULL) { // 2D hidden matrices go to muon
+            muonUpdate(l->weights, l->weight_grads, l->weight_muon, lr);
+        } else {
+            adamUpdate(l->weights, l->weight_grads, l->weight_adam, lr);
+        }
+        requantizeLayer(l); // keep the bitnet packing in sync with the masters
+    }
+}
 
 matrix *unpackWeights(uint8_t *packed_weights, float scale, int rows, int cols) { // unpacks packed weights
     matrix *float_weights = newPersistentMatrix(rows, cols); // float weights
@@ -562,7 +645,7 @@ void clipGradients(matrix *m, float max_norm) { // gradient clipping to stop the
     }
 }
 
-matrix *backward(layer *l, matrix *input, matrix *output_grad, float learning_rate, matrix *preact) { // backprop is hard.
+matrix *backward(layer *l, matrix *input, matrix *output_grad, matrix *preact) { // backprop is hard.
     // output_grad is the gradient from the loss function
     // we need to propagate it back and update weights/biases
 
@@ -583,26 +666,21 @@ matrix *backward(layer *l, matrix *input, matrix *output_grad, float learning_ra
     matrix *input_t = transposeMatrix(input); // computes weight gradients
     matrix *weight_grad = multiplyMatrix(input_t, activation_grad); // computes weight gradients
 
-    if (l->weight_muon != NULL) { // update weights
-        muonUpdate(l->weights, weight_grad, l->weight_muon, learning_rate);
-    } else {
-        adamUpdate(l->weights, weight_grad, l->weight_adam, learning_rate);
+    // store the gradients on the layer. optimizerStep() consumes them at the end of the step
+    int total = l->weights->rows * l->weights->columns;
+    for (i = 0; i < total; i++) {
+        l->weight_grads->data[i] = weight_grad->data[i];
     }
 
-    // Update biases
-    matrix *bias_grad = newMatrix(1, activation_grad->columns); // (we need a temporary matrix for the bias gradient)
-    for (j = 0; j < activation_grad->columns; j++) {
+    for (j = 0; j < activation_grad->columns; j++) { // bias gradient = column sums of the activation gradient
         float bg = 0;
         for (i = 0; i < activation_grad->rows; i++) {
             bg += getVal(activation_grad, i, j);
         }
-        setVal(bias_grad, 0, j, bg);
+        l->bias_grads->data[j] = bg;
     }
-    adamUpdate(l->biases, bias_grad, l->bias_adam, learning_rate); // updates
-    freeMatrix(bias_grad); // frees
 
-    int total = l->weights->rows * l->weights->columns; // unpacks the weights in place because optimization
-    for (int i = 0; i < total; i++) {
+    for (int i = 0; i < total; i++) {// unpacks the weights in place because optimization
         int byte_idx = i / 4;
         int bit_offset = 6 - ((i % 4) * 2);
         uint8_t two_bit = (l->packed_weights[byte_idx] >> bit_offset) & 0x03;
@@ -614,30 +692,9 @@ matrix *backward(layer *l, matrix *input, matrix *output_grad, float learning_ra
         l->unpacked_weights->data[i] = val * l->scale;
     }
 
+    refreshUnpacked(l); // the old backward refreshed the ternary copy right here, so input gradients must see the current packing
     matrix *weights_t = transposeMatrix(l->unpacked_weights); // Compute input gradient using cache
     matrix *input_grad = multiplyMatrix(activation_grad, weights_t);
-
-    float abs_sum = 0.0f; // Re quantize in place (super mega faster than previously)
-    for (int i = 0; i < total; i++) {
-        abs_sum += fabsf(l->weights->data[i]);
-    }
-    l->scale = abs_sum / total;
-    float threshold = 0.5f * l->scale;
-    int packed_size = (total + 3) / 4;
-
-    for (int i = 0; i < packed_size; i++) {
-        uint8_t byte = 0;
-        for (int j = 0; j < 4; j++) {
-            int weight_idx = i * 4 + j;
-            if (weight_idx < total) {
-                float w = l->weights->data[weight_idx];
-                int two_bit = get2BitValue(w, threshold);
-                int shift = 6 - (j * 2);
-                byte |= (two_bit << shift); // comment
-            }
-        }
-        l->packed_weights[i] = byte; // overwrite in place
-    }
 
     freeMatrix(weights_t); // Free me from this hell
     freeMatrix(activation_grad);
@@ -833,7 +890,7 @@ void networkBackward(network *net, forward_cache *cache, matrix *output_grad, fl
 
     for (i = net->num_layers - 2; i >= 0; i--) { // loop
         matrix *layer_input = (i == 0) ? cache->layer_outputs[net->num_layers - 1] : cache->layer_outputs[i - 1]; // makes a matrix called layer input, does a whole buncha stuff i dont understand :)
-        matrix *prev_grad = backward(&net->layers[i], layer_input, current_grad, learning_rate, cache->layer_preacts[i]); // makes yet another matrix called prev_grad, sets it to a backward pass of something
+        matrix *prev_grad = backward(&net->layers[i], layer_input, current_grad, cache->layer_preacts[i]); // makes yet another matrix called prev_grad, sets it to a backward pass of something
 
         if (current_grad != output_grad) freeMatrix(current_grad); // if the current gradient isnt the same as output gradient, free current_grad
         current_grad = prev_grad; // sets current_grad to prev_grad
@@ -1390,6 +1447,29 @@ transformer_network *createTransformerNetwork(int num_blocks, int input_size, in
     return net; // returns the network
 }
 
+optimizer *buildOptimizer(transformer_network *net, layer *unembed) { // walks the model once and collects every weight and bias into parameter groups
+    int count = net->num_blocks * 14 + 2; // 7 layers per block, weights + biases each, plus unembed weights and biases
+    optimizer *opt = malloc(sizeof(optimizer));
+    opt->groups = malloc(count * sizeof(param_group));
+    opt->count = count;
+    opt->lr = 0.0f;
+
+    int k = 0;
+    for (int b = 0; b < net->num_blocks; b++) {
+        transformer_block *blk = net->blocks[b];
+        layer *layers[7] = {&blk->wq, &blk->wk, &blk->wv, &blk->wo, &blk->ff_w_gate, &blk->ff_w_up, &blk->ff_w_down};
+        for (int i = 0; i < 7; i++) {
+            allocLayerGrads(layers[i]); // gradient buffers, written by backward(), consumed by optimizerStep()
+            opt->groups[k++] = (param_group){layers[i], 0, 1.0f};
+            opt->groups[k++] = (param_group){layers[i], 1, 1.0f};
+        }
+    }
+    allocLayerGrads(unembed);
+    opt->groups[k++] = (param_group){unembed, 0, 1.0f};
+    opt->groups[k++] = (param_group){unembed, 1, 1.0f};
+    return opt; // returns
+}
+
 void freeTransformerNetwork(transformer_network *net) { // frees a transformer network
     if (net == NULL) return; // if the network is null, return
     int i; // loop variable
@@ -1612,9 +1692,9 @@ matrix *rmsNormBackward(matrix *grad_out, matrix *normalized_out, matrix *origin
     return grad_in; // returns
 }
 
-matrix *transformerBackward(transformer_block *block, transformer_cache *cache, matrix *output_grad, float learning_rate) { // transformer backward function. does a bunch of super esoteric math
+matrix *transformerBackward(transformer_block *block, transformer_cache *cache, matrix *output_grad) { // transformer backward function. does a bunch of super esoteric math
     matrix *ff_out_grad = output_grad; // Backward through ff_w_down
-    matrix *prod_grad = backward(&block->ff_w_down, cache->prod, ff_out_grad, learning_rate, cache->preact_ff);
+    matrix *prod_grad = backward(&block->ff_w_down, cache->prod, ff_out_grad, cache->preact_ff);
 
     // Backward through elementwise multiply
     matrix *gate_grad = multiplyElementWise(prod_grad, cache->up); // prod = gate * up => d(gate) = d(prod) * up, d(up) = d(prod) * gate
@@ -1626,8 +1706,8 @@ matrix *transformerBackward(transformer_block *block, transformer_cache *cache, 
         gate_grad->data[i] *= silu_derivative(preact_val);
     }
 
-    matrix *norm2_grad_from_gate = backward(&block->ff_w_gate, cache->norm2, gate_grad, learning_rate, cache->preact_gate); // Backward through ff_w_gate and ff_w_up
-    matrix *norm2_grad_from_up = backward(&block->ff_w_up, cache->norm2, up_grad, learning_rate, cache->preact_up);
+    matrix *norm2_grad_from_gate = backward(&block->ff_w_gate, cache->norm2, gate_grad, cache->preact_gate); // Backward through ff_w_gate and ff_w_up
+    matrix *norm2_grad_from_up = backward(&block->ff_w_up, cache->norm2, up_grad, cache->preact_up);
 
     freeMatrix(gate_grad);
     freeMatrix(up_grad);
@@ -1643,15 +1723,15 @@ matrix *transformerBackward(transformer_block *block, transformer_cache *cache, 
     freeMatrix(after_attn_grad_from_ff);
 
     matrix *proj_out_grad = after_attn_grad; // wo backward
-    matrix *attn_out_grad = backward(&block->wo, cache->attn_out, proj_out_grad, learning_rate, cache->preact_o);
+    matrix *attn_out_grad = backward(&block->wo, cache->attn_out, proj_out_grad, cache->preact_o);
 
     matrix *Q_grad, *K_grad, *V_grad; // Attention backward
     attentionBackward(cache->Q, cache->K, cache->V, attn_out_grad, &Q_grad, &K_grad, &V_grad);
     freeMatrix(attn_out_grad);
 
-    matrix *norm1_grad_q = backward(&block->wq, cache->norm1, Q_grad, learning_rate, cache->preact_q);// projections backward
-    matrix *norm1_grad_k = backward(&block->wk, cache->norm1, K_grad, learning_rate, cache->preact_k);
-    matrix *norm1_grad_v = backward(&block->wv, cache->norm1, V_grad, learning_rate, cache->preact_v);
+    matrix *norm1_grad_q = backward(&block->wq, cache->norm1, Q_grad, cache->preact_q);// projections backward
+    matrix *norm1_grad_k = backward(&block->wk, cache->norm1, K_grad, cache->preact_k);
+    matrix *norm1_grad_v = backward(&block->wv, cache->norm1, V_grad, cache->preact_v);
 
     freeMatrix(Q_grad);
     freeMatrix(K_grad);
