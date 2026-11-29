@@ -314,38 +314,41 @@ adam_state *createAdamState(matrix *weights) { // creates an adam state optimize
     return state; // returns state
 }
 
-void adamUpdate(matrix *weights, matrix *grads, adam_state *state, float lr) { // updates adam. now ADOPT + cautious
-    state->t++; // increments timestep
+void adoptRow(float *w, float *m, float *v, float *g_prev, float *g, int n, int *t, float lr) { // ONE adopt step for ONE row of raw floats, made for embeddingBackward
+    (*t)++; // one timestep per row stepped
     float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f; // floatsss
-    float bias1 = 1.0f - powf(beta1, state->t); // bias correction for the first moment only now
+    float bias1 = 1.0f - powf(beta1, *t); // bias correction for the first moment only
 
-    for (int i = 0; i < weights->rows * weights->columns; i++) {
-        float g = grads->data[i];
+    for (int j = 0; j < n; j++) {
+        float gj = g[j];
 
-        if (state->t == 1) { // v starts as g*g and the update is basically just "go that way"
-            state->m->data[i] = g;
-            state->v->data[i] = g * g;
-            state->g_prev->data[i] = g;
-            weights->data[i] -= lr * g / (sqrtf(g * g) + eps);
+        if (*t == 1) { // v starts as g*g and the update is basically just "go that way"
+            m[j] = gj;
+            v[j] = gj * gj;
+            g_prev[j] = gj;
+            w[j] -= lr * gj / (sqrtf(gj * gj) + eps);
             continue;
         }
 
-        state->m->data[i] = beta1 * state->m->data[i] + (1.0f - beta1) * g; // today's gradient
-        state->v->data[i] = beta2 * state->v->data[i] + (1.0f - beta2)
-        * state->g_prev->data[i] * state->g_prev->data[i]; // second moment: YESTERDAY'S gradient (adopt)
+        m[j] = beta1 * m[j] + (1.0f - beta1) * gj; // momentum: today's gradient
+        v[j] = beta2 * v[j] + (1.0f - beta2) * g_prev[j] * g_prev[j]; // second moment: YESTERDAY'S gradient (adopt)
 
-        float m_hat = state->m->data[i] / bias1;
-        float v_now = state->v->data[i];
-        float v_floor = (1.0f - beta2) * g * g;
+        float m_hat = m[j] / bias1;
+        float v_now = v[j];
+        float v_floor = (1.0f - beta2) * gj * gj;
         if (v_now < v_floor) v_now = v_floor;
 
         float update = m_hat / (sqrtf(v_now) + eps); // no bias2 correction needed anymore. also one less powf >:)
 
-        if (update * g <= 0.0f) update = 0.0f; // cautious: if the update and the current gradient disagree, dont move at all
+        if (update * gj <= 0.0f) update = 0.0f; // cautious: if the update and the current gradient disagree, dont move at all
 
-        weights->data[i] -= lr * update;
-        state->g_prev->data[i] = g; // remember today's gradient for tomorrow's v
+        w[j] -= lr * update;
+        g_prev[j] = gj; // remember today's gradient for tomorrow's v
     }
+}
+
+void adamUpdate(matrix *weights, matrix *grads, adam_state *state, float lr) { // updates adam. now ADOPT + cautious. the whole matrix is just one big row as far as adoptRow cares
+    adoptRow(weights->data, state->m->data, state->v->data, state->g_prev->data, grads->data, weights->rows * weights->columns, &state->t, lr);
 }
 
 typedef struct { // muon optimizer!!! adam on crack
@@ -1378,25 +1381,27 @@ matrix *embeddingForward(embedding *e, int *token_ids, int seq_len) { // forward
     return out; // returns
 }
 
-void embeddingBackward(embedding *e, int *token_ids, int seq_len, matrix *input_grad, float learning_rate) { // embedding backward with ADAM
-    // Create a gradient matrix with the embedding weights size
-    matrix *weight_grad = newMatrix(e->vocab_size, e->embedding_dim); // starts filled with 0s
+void embeddingBackward(embedding *e, int *token_ids, int seq_len, matrix *input_grad, float learning_rate) { // embedding backward, sparse. only the token rows present in the sequence get stepped, every other row keeps its optimizer state frozen. fixes the dense version bleeding momentum away on absent tokens every step
+    adam_state *st = e->weight_adam;
 
-    int i, j;
-    for (i = 0; i < seq_len; i++) { // Populate the gradients for the tokens that were in sequence
+    for (int i = 0; i < seq_len; i++) { // walk the sequence
         int token_id = token_ids[i];
         if (token_id < 0 || token_id >= e->vocab_size) continue;
 
-        for (j = 0; j < e->embedding_dim; j++) {
-            float grad = getVal(input_grad, i, j);
-            float existing = getVal(weight_grad, token_id, j);
-            setVal(weight_grad, token_id, j, existing + grad);
+        int dup = 0; // a token appearing twice gets ONE update with the gradients summed, not two updates
+        for (int k = 0; k < i; k++) if (token_ids[k] == token_id) { dup = 1; break; }
+        if (dup) continue;
+
+        float g[e->embedding_dim]; // this token's gradient row, summed over every position it holds
+        for (int j = 0; j < e->embedding_dim; j++) g[j] = 0.0f;
+        for (int k = i; k < seq_len; k++) { // scan from i, the dup check proved nothing earlier can match
+            if (token_ids[k] != token_id) continue;
+            for (int j = 0; j < e->embedding_dim; j++) g[j] += getVal(input_grad, k, j);
         }
+
+        int row = token_id * e->embedding_dim; // where this token's row starts in each matrix
+        adoptRow(&e->weights->data[row], &st->m->data[row], &st->v->data[row], &st->g_prev->data[row], g, e->embedding_dim, &st->t, learning_rate); // sfahusfailargbhk
     }
-
-    adamUpdate(e->weights, weight_grad, e->weight_adam, learning_rate); // Update the embedding weights
-
-    freeMatrix(weight_grad); // free the temporary matrix
 }
 
 matrix *unembeddingForward(matrix *input, layer *unembed, float *z_out) { // float unembedding forward pass
