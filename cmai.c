@@ -399,7 +399,7 @@ matrix *newtonSchulz5(matrix *G) { // 5 step newton schulz, pushes singular valu
     return X; // returns
 }
 
-void muonUpdate(matrix *weights, matrix *grads, muon_state *st, float lr) { // muon update
+void muonUpdate(matrix *weights, matrix *grads, muon_state *st, float lr) { // muon update with nesterov
     int n = weights->rows * weights->columns;
 
     float gnorm_sq = 0.0f;
@@ -408,18 +408,20 @@ void muonUpdate(matrix *weights, matrix *grads, muon_state *st, float lr) { // m
 
     st->t++; // increase time
     const float beta = 0.95f;
-    float bias = 1.0f - powf(beta, st->t); // momentum bias correction
 
     // m = beta * m + (1 - beta) * g
     for (int i = 0; i < n; i++) {
         st->m->data[i] = beta * st->m->data[i] + (1.0f - beta) * grads->data[i];
     }
 
-    // m_hat = m / (1 - beta^t)
-    matrix *m_hat = newMatrix(weights->rows, weights->columns);
-    for (int i = 0; i < n; i++) m_hat->data[i] = st->m->data[i] / bias;
+    // nesterov: use the gradient at full weight mixed with the buffer, not plain m.
+    // the gradient gets counted roughly twice and it just converges faster
+    matrix *update = newMatrix(weights->rows, weights->columns);
+    for (int i = 0; i < n; i++) {
+        update->data[i] = (1.0f - beta) * grads->data[i] + beta * st->m->data[i];
+    }
 
-    matrix *U = newtonSchulz5(m_hat); // Orthogonalize
+    matrix *U = newtonSchulz5(update); // Orthogonalize. NS normalizes its input, so the old bias correction was mathematically dead code
 
     // Shape scaling. If your loss barely moves, raise this, if it explodes, lower it.
     float d_in  = (float)weights->rows;
