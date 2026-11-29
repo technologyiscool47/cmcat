@@ -227,11 +227,6 @@ float linear(float x) { // linear activation, literally does nothing
     return x; // does nothing
 }
 
-float relu(float x) { // makes a function
-    if (x < 0) return 0; // If x is less than 0, return 0
-    return x; // return x
-}
-
 float sigmoid(float x) { // makes the sigmoid function
     return 1.0f / (1.0f + expf(-x)); // return one difided by the sum of one plus the exponent of negative x
 }
@@ -453,18 +448,14 @@ typedef struct { // new struct
     uint8_t *packed_weights; // bitnet weights
     float scale; // scaling factor for the whole layer
     matrix *unpacked_weights; // unpacked weights because optimization
-    matrix *biases; // biases
     float (*activation)(float); // activation
     adam_state *weight_adam; // adam weight
-    adam_state *bias_adam; // adam bias
     muon_state *weight_muon; // if non-NULL, Muon is used for the weights
     matrix *weight_grads; // gradient buffer. backward() writes it, optimizerStep() reads it
-    matrix *bias_grads; // same deal for the bias row
 } layer;
 
 void allocLayerGrads(layer *l) { // persistent gradient buffers. persistent so they survive resetArena
     l->weight_grads = newPersistentMatrix(l->weights->rows, l->weights->columns);
-    l->bias_grads = newPersistentMatrix(1, l->biases->columns);
 }
 
 void refreshUnpacked(layer *l) { // unpacks the packing into unpacked_weights
@@ -521,18 +512,21 @@ typedef struct { // the whole optimizer: every parameter group in the model, in 
     param_group *groups;
     int count;
     float lr; // base learning rate, set from the training loop every step
+    float wd; // decoupled weight decay
 } optimizer;
+
+void weightDecay(matrix *w, float lr, float wd) { // decoupled weight decay, the muon way
+    if (wd <= 0.0f) return;
+    float f = 1.0f - lr * wd;
+    for (int i = 0; i < w->rows * w->columns; i++) w->data[i] *= f;
+}
 
 void optimizerStep(optimizer *opt) { // THE update pass. dispatches every group to its optimizer. clipping, weight decay and per-group lr all plug in here later
     for (int g = 0; g < opt->count; g++) {
         param_group *pg = &opt->groups[g];
         layer *l = pg->owner;
         float lr = opt->lr * pg->lr_mult;
-
-        if (pg->is_bias) { // biases are always adopt
-            adamUpdate(l->biases, l->bias_grads, l->bias_adam, lr);
-            continue;
-        }
+        weightDecay(l->weights, lr, opt->wd); // decoupled decay before the update. every group is a weight group now
 
         if (l->weight_muon != NULL) { // 2D hidden matrices go to muon
             muonUpdate(l->weights, l->weight_grads, l->weight_muon, lr);
@@ -589,7 +583,7 @@ matrix *forward(layer *l, matrix *input, matrix *preact_out) { // i HATE forward
     int i, j; // variables
     for (i = 0; i < weighted->rows; i++) // disgusting loop
         for (j = 0; j < weighted->columns; j++) { // disgusting loop
-            float val = getVal(weighted, i, j) + getVal(l->biases, 0, j); // evil declaration of a variable, adds biases
+            float val = getVal(weighted, i, j); // evil declaration of a variable
             setVal(preact_out, i, j, val); // evil preact variable. part of a horrible fix later on
             val = l->activation(val); // horrible variable
             setVal(weighted, i, j, val); // sets a value
@@ -612,19 +606,8 @@ float linear_derivative(float x) { // linear derivative, literally just returns 
     return 1.0f; // the derivative of x is always 1
 }
 
-float relu_derivative(float x) { // relu but derivative :thumbsup:
-    return x > 0 ? 1.0f : 0.0f; // math.
-}
-
-float sigmoid_derivative(float x) { // sigmoid but derivative
-    float s = sigmoid(x); // sigmoid
-    return s * (1.0f - s); // derivative
-}
-
 float activation_derivative(float (*func)(float), float x) { // absolutely, yes, of course
     if (func == linear) return linear_derivative(x);
-    if (func == relu) return relu_derivative(x);
-    if (func == sigmoid) return sigmoid_derivative(x);
     if (func == silu) return silu_derivative(x);
     return 0;
 }
@@ -652,7 +635,7 @@ void clipGradients(matrix *m, float max_norm) { // gradient clipping to stop the
 
 matrix *backward(layer *l, matrix *input, matrix *output_grad, matrix *preact) { // backprop is hard.
     // output_grad is the gradient from the loss function
-    // we need to propagate it back and update weights/biases
+    // we need to propagate it back and update weights, no biases
 
     matrix *activation_grad = newMatrix(output_grad->rows, output_grad->columns); // declaration of independence
     int i, j; // declaration of variables
@@ -675,14 +658,6 @@ matrix *backward(layer *l, matrix *input, matrix *output_grad, matrix *preact) {
     int total = l->weights->rows * l->weights->columns;
     for (i = 0; i < total; i++) {
         l->weight_grads->data[i] = weight_grad->data[i];
-    }
-
-    for (j = 0; j < activation_grad->columns; j++) { // bias gradient = column sums of the activation gradient
-        float bg = 0;
-        for (i = 0; i < activation_grad->rows; i++) {
-            bg += getVal(activation_grad, i, j);
-        }
-        l->bias_grads->data[j] = bg;
     }
 
     for (int i = 0; i < total; i++) {// unpacks the weights in place because optimization
@@ -802,138 +777,6 @@ void qkNormInPlace(matrix *m, int num_groups) { /* qk-norm. normalizes each head
                 m->data[base + d] /= rms; // every head's q (or k) vector now has RMS 1
         }
     }
-}
-
-/* ------------ *\
-   | Networks |
-\* ------------ */
-
-
-//  </ From here, the math gets more complicated, i copypasted some of it, i mostly understand what it does but i guess it works >
-
-typedef struct { // YAY! New struct
-    layer *layers; // layers
-    int num_layers; // how many layers
-} network; // Elías
-
-network *createNetwork(int *sizes, int num_layers, float (*activation)(float)) { // i have a good feeling about this
-    if (num_layers <= 0) return NULL; // HELL YEAH WE'RE CHECKING IF THE num_layers IS LESS THAN 0
-    network *net = malloc(sizeof(network)); // LETS GOOO we're allocating!!!!
-    net->num_layers = num_layers; // YAHAHAHA THE num_layers IS num_layers!
-    net->layers = malloc(num_layers * sizeof(layer)); // ALLOCATION TIMEEE
-
-    int i, j; // YOO WE GOT LOOP VARIABLES
-    for (i = 0; i < num_layers - 1; i++) { // LOOPY LOOPING LOOPS
-        net->layers[i].weights = newMatrix(sizes[i], sizes[i+1]); // We're doing weights baby :D
-        net->layers[i].biases = newMatrix(1, sizes[i+1]); // WOO HOO biases now
-        net->layers[i].activation = activation; // Can't forget about the activation
-
-        for (j = 0; j < sizes[i] * sizes[i+1]; j++) // MORE LOOPS HAHA
-            net->layers[i].weights->data[j] = (rand() % 100) / 100.0f - 0.5; // random initialization for weights
-    }
-
-    return net; // We're returning!!!!! :)
-}
-
-// Alright the sugar rush ended
-
-void freeNetwork(network *net) { // Make a function
-    if (net == NULL) return; // If the network is NULL, return
-    int i; // Variable
-    for (i = 0; i < net->num_layers - 1; i++) { // Loop
-        freeMatrix(net->layers[i].weights); // Two allocations, two frees
-        freeMatrix(net->layers[i].biases); // mhm
-    }
-    free(net->layers); // Two allocations, two frees
-    free(net); // mhm
-}
-
-typedef struct { // New struct just for the forward cache
-    matrix **layer_outputs; // outputs from each layer
-    matrix **layer_preacts; // new!!!!
-    int num_outputs; // Number of outputs
-} forward_cache; // Alias
-
-void freeForwardCache(forward_cache *cache) { // Free forward cache
-    if (cache == NULL) return; // if cache is null, return
-    int i; // int i
-    for (i = 0; i < cache->num_outputs - 1; i++) { // loop
-        freeMatrix(cache->layer_outputs[i]); // free da matrix
-        freeMatrix(cache->layer_preacts[i]); // free da other ANNOYING matrix
-    }
-    free(cache->layer_outputs); // free the layer outputs
-    free(cache->layer_preacts); // i hate preacts so i free them
-    free(cache); // free the cache
-}
-
-forward_cache *networkForward(network *net, matrix *input) { // makes a function that takes a network and an input
-    forward_cache *cache = malloc(sizeof(forward_cache)); // allocating the cache
-    cache->num_outputs = net->num_layers; // making the num_outputs num_layers
-    cache->layer_outputs = malloc(net->num_layers * sizeof(matrix *)); // allocating the outputs
-    cache->layer_preacts = malloc(net->num_layers * sizeof(matrix *)); // allocating the ANNOYING preacts
-
-    matrix *current = input; // making the current matrix  the input
-    int i; // i
-
-    for (i = 0; i < net->num_layers - 1; i++) { // loopy loop loop
-        cache->layer_preacts[i] = newMatrix(current->rows, net->layers[i].weights->columns);
-        matrix *output = forward(&net->layers[i], current, cache->layer_preacts[i]); // sets the output to the forward pass of something
-        cache->layer_outputs[i] = output; // sets the caches layer outputs to output
-        current = output; // sets current to output
-    }
-
-    cache->layer_outputs[net->num_layers - 1] = input; // store input for backprop
-
-    return cache; // mystery
-}
-
-void networkBackward(network *net, forward_cache *cache, matrix *output_grad, float learning_rate) { // backward pass function for networks. takes:
-    // a network, a forward cache, a matrix which will be the output and a learning rate
-
-    matrix *current_grad = output_grad; // makes a matrix called current_grad, sets it to output_grad
-    int i; // loop variable
-
-    for (i = net->num_layers - 2; i >= 0; i--) { // loop
-        matrix *layer_input = (i == 0) ? cache->layer_outputs[net->num_layers - 1] : cache->layer_outputs[i - 1]; // makes a matrix called layer input, does a whole buncha stuff i dont understand :)
-        matrix *prev_grad = backward(&net->layers[i], layer_input, current_grad, cache->layer_preacts[i]); // makes yet another matrix called prev_grad, sets it to a backward pass of something
-
-        if (current_grad != output_grad) freeMatrix(current_grad); // if the current gradient isnt the same as output gradient, free current_grad
-        current_grad = prev_grad; // sets current_grad to prev_grad
-    }
-
-    if (current_grad != output_grad) freeMatrix(current_grad); // if the current gradient isnt the same as output gradient, free current_grad
-}
-
-
-/* ----------------- *\
-   | Miscellaneous |
-\* ----------------- */
-
-
-void saveNetwork(network *net, const char *filename) { // save Network
-    FILE *f = fopen(filename, "wb"); // open file
-    if (f == NULL) return; // if it failed, return
-
-    int i; // mysterious
-    for (i = 0; i < net->num_layers - 1; i++) { // loop
-        fwrite(net->layers[i].weights->data, sizeof(float), net->layers[i].weights->rows * net->layers[i].weights->columns, f); // write net->layers[i].weights->data to f. the fwrite function is very difficult :(((
-        fwrite(net->layers[i].biases->data, sizeof(float), net->layers[i].biases->rows * net->layers[i].biases->columns, f); // same but with biases
-    }
-
-    fclose(f); // close file
-}
-
-void loadNetwork(network *net, const char *filename) { // load Network
-    FILE *f = fopen(filename, "rb"); // open file
-    if (f == NULL) return; // if it failed, quit
-
-    int i; // i dont know what this does
-    for (i = 0; i < net->num_layers - 1; i++) { // loop
-        fread(net->layers[i].weights->data, sizeof(float), net->layers[i].weights->rows * net->layers[i].weights->columns, f); // similar to the fwrites in saveNetwork, also difficult :(
-        fread(net->layers[i].biases->data, sizeof(float), net->layers[i].biases->rows * net->layers[i].biases->columns, f); // biases
-    }
-
-    fclose(f); // CLOSE CLOSE CLOSE
 }
 
 /* --------------------------- *\
@@ -1126,43 +969,35 @@ typedef struct { // We're doing transformers now
     layer ff_w_down;
 } transformer_block; // Alias
 
-transformer_block *createTransformerBlock(int input_size, int hidden_size, float (*activation)(float)) { // creates a transformer block. takes an input size, a hidden size and an activation
+transformer_block *createTransformerBlock(int input_size, int hidden_size) { // creates a transformer block. takes an input size and a hidden size
     transformer_block *block = calloc(1, sizeof(transformer_block)); // allocates the block
     if (block == NULL) return NULL;
 
     int kv_dim = (input_size / NUM_HEADS) * NUM_KV_GROUPS; // kv dimensions
 
     block->wq.weights = newPersistentMatrix(input_size, input_size); // projection initialization. its very repetitive so no comment
-    block->wq.biases = newPersistentMatrix(1, input_size);
     block->wq.activation = linear;
 
     block->wk.weights = newPersistentMatrix(input_size, kv_dim);
-    block->wk.biases = newPersistentMatrix(1, kv_dim);
     block->wk.activation = linear;
 
     block->wv.weights = newPersistentMatrix(input_size, kv_dim);
-    block->wv.biases = newPersistentMatrix(1, kv_dim);
     block->wv.activation = linear;
 
     block->wo.weights = newPersistentMatrix(input_size, input_size);
-    block->wo.biases = newPersistentMatrix(1, input_size);
     block->wo.activation = linear;
 
     block->wq.weight_adam = NULL; // state stuffs
     block->wq.weight_muon = createMuonState(block->wq.weights);
-    block->wq.bias_adam = createAdamState(block->wq.biases);
 
     block->wk.weight_adam = NULL;
     block->wk.weight_muon = createMuonState(block->wk.weights);
-    block->wk.bias_adam = createAdamState(block->wk.biases);
 
     block->wv.weight_adam = NULL;
     block->wv.weight_muon = createMuonState(block->wv.weights);
-    block->wv.bias_adam = createAdamState(block->wv.biases);
 
     block->wo.weight_adam = NULL;
     block->wo.weight_muon = createMuonState(block->wo.weights);
-    block->wo.bias_adam = createAdamState(block->wo.biases);
 
     // Randomize the projection weights
     float scale = 1.0f / sqrtf(input_size);
@@ -1191,11 +1026,9 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size, float
     // Swiglu
 
     block->ff_w_gate.weights = newPersistentMatrix(input_size, hidden_size); // Gate layer (input_size -> hidden_size)
-    block->ff_w_gate.biases = newPersistentMatrix(1, hidden_size);
     block->ff_w_gate.activation = linear; // SiLU is applied manually later
     block->ff_w_gate.weight_adam = NULL;
     block->ff_w_gate.weight_muon = createMuonState(block->ff_w_gate.weights);
-    block->ff_w_gate.bias_adam = createAdamState(block->ff_w_gate.biases);
     float scale_gate = 1.0f / sqrtf(input_size);
     for (int i = 0; i < input_size * hidden_size; i++) {
         block->ff_w_gate.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale_gate;
@@ -1204,11 +1037,9 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size, float
     block->ff_w_gate.unpacked_weights = unpackWeights(block->ff_w_gate.packed_weights, block->ff_w_gate.scale, block->ff_w_gate.weights->rows, block->ff_w_gate.weights->columns);
 
     block->ff_w_up.weights = newPersistentMatrix(input_size, hidden_size); // Up layer (input_size -> hidden_size)
-    block->ff_w_up.biases = newPersistentMatrix(1, hidden_size);
     block->ff_w_up.activation = linear;
     block->ff_w_up.weight_adam = NULL;
     block->ff_w_up.weight_muon = createMuonState(block->ff_w_up.weights);
-    block->ff_w_up.bias_adam = createAdamState(block->ff_w_up.biases);
     float scale_up = 1.0f / sqrtf(input_size);
     for (int i = 0; i < input_size * hidden_size; i++) {
         block->ff_w_up.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale_up;
@@ -1217,11 +1048,9 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size, float
     block->ff_w_up.unpacked_weights = unpackWeights(block->ff_w_up.packed_weights, block->ff_w_up.scale, block->ff_w_up.weights->rows, block->ff_w_up.weights->columns);
 
     block->ff_w_down.weights = newPersistentMatrix(hidden_size, input_size); // Down layer (hidden_size -> input_size)
-    block->ff_w_down.biases = newPersistentMatrix(1, input_size);
     block->ff_w_down.activation = linear;
     block->ff_w_down.weight_adam = NULL;
     block->ff_w_down.weight_muon = createMuonState(block->ff_w_down.weights);
-    block->ff_w_down.bias_adam = createAdamState(block->ff_w_down.biases);
     float scale_down = 1.0f / sqrtf(hidden_size);
     for (int i = 0; i < hidden_size * input_size; i++) {
         block->ff_w_down.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale_down;
@@ -1235,7 +1064,6 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size, float
 void freeLayer(layer *l) { // function to free a layer
     if (l == NULL) return; // if layer doesnt exist, return
     freePersistentMatrix(l->weights); // free
-    freePersistentMatrix(l->biases);
     freePersistentMatrix(l->unpacked_weights);
 
     if (l->packed_weights != NULL) {
@@ -1247,13 +1075,6 @@ void freeLayer(layer *l) { // function to free a layer
         freePersistentMatrix(l->weight_adam->v);
         freePersistentMatrix(l->weight_adam->g_prev);
         free(l->weight_adam);
-    }
-
-    if (l->bias_adam != NULL) {
-        freePersistentMatrix(l->bias_adam->m);
-        freePersistentMatrix(l->bias_adam->v);
-        freePersistentMatrix(l->bias_adam->g_prev);
-        free(l->bias_adam);
     }
 
     if (l->weight_muon != NULL) { // free muon momentum buffer
@@ -1383,8 +1204,10 @@ matrix *embeddingForward(embedding *e, int *token_ids, int seq_len) { // forward
     return out; // returns
 }
 
-void embeddingBackward(embedding *e, int *token_ids, int seq_len, matrix *input_grad, float learning_rate) { // embedding backward, sparse. only the token rows present in the sequence get stepped, every other row keeps its optimizer state frozen. fixes the dense version bleeding momentum away on absent tokens every step
+void embeddingBackward(embedding *e, int *token_ids, int seq_len, matrix *input_grad, float learning_rate, float wd) { // embedding backward, sparse. only the token rows present in the sequence get stepped, every other row keeps its optimizer state frozen. fixes the dense version bleeding momentum away on absent tokens every step
     adam_state *st = e->weight_adam;
+
+    weightDecay(e->weights, learning_rate, wd); // decoupled decay
 
     for (int i = 0; i < seq_len; i++) { // walk the sequence
         int token_id = token_ids[i];
@@ -1408,12 +1231,6 @@ void embeddingBackward(embedding *e, int *token_ids, int seq_len, matrix *input_
 
 matrix *unembeddingForward(matrix *input, layer *unembed, float *z_out) { // float unembedding forward pass
     matrix *logits = ternaryMultiplyMatrix(input, unembed->packed_weights, unembed->scale, unembed->weights->rows, unembed->weights->columns); // logits
-    // Add biases
-    for (int i = 0; i < logits->rows; i++) {
-        for (int j = 0; j < logits->columns; j++) {
-            logits->data[i * logits->columns + j] += unembed->biases->data[j];
-        }
-    }
 
     if (z_out != NULL) { // z-loss bookkeeping. must happen BEFORE softmax eats the logits
         float z_sum = 0.0f;
@@ -1439,8 +1256,8 @@ typedef struct { // new struct!!!! transformer networksssss
     int num_blocks; // how many blocks
 } transformer_network; // alias
 
-transformer_network *createTransformerNetwork(int num_blocks, int input_size, int hidden_size, float (*activation)(float)) { // new function!!! takes the number of transformer blocks, input size,
-    if (num_blocks <= 0) return NULL; // if the number of blocks is less than 0, return null                                   // hidden size and an activation
+transformer_network *createTransformerNetwork(int num_blocks, int input_size, int hidden_size) { // new function!!! takes the number of transformer blocks, input size and a hidden size
+    if (num_blocks <= 0) return NULL; // if the number of blocks is less than 0, return null
 
     transformer_network *net = malloc(sizeof(transformer_network)); // allocates the network
     net->num_blocks = num_blocks; // sets number of blocks
@@ -1448,14 +1265,14 @@ transformer_network *createTransformerNetwork(int num_blocks, int input_size, in
 
     int i; // loop variable
     for (i = 0; i < num_blocks; i++) { // loops through number of blocks
-        net->blocks[i] = createTransformerBlock(input_size, hidden_size, activation); // creates the blocks
+        net->blocks[i] = createTransformerBlock(input_size, hidden_size); // creates the blocks
     }
 
     return net; // returns the network
 }
 
-optimizer *buildOptimizer(transformer_network *net, layer *unembed) { // walks the model once and collects every weight and bias into parameter groups
-    int count = net->num_blocks * 14 + 2; // 7 layers per block, weights + biases each, plus unembed weights and biases
+optimizer *buildOptimizer(transformer_network *net, layer *unembed) { // walks the model once and collects every weight into parameter groups
+    int count = net->num_blocks * 7 + 1; // 7 layers per block, weights, no biases, plus the unembed weight
     optimizer *opt = malloc(sizeof(optimizer));
     opt->groups = malloc(count * sizeof(param_group));
     opt->count = count;
@@ -1468,12 +1285,10 @@ optimizer *buildOptimizer(transformer_network *net, layer *unembed) { // walks t
         for (int i = 0; i < 7; i++) {
             allocLayerGrads(layers[i]); // gradient buffers, written by backward(), consumed by optimizerStep()
             opt->groups[k++] = (param_group){layers[i], 0, 1.0f};
-            opt->groups[k++] = (param_group){layers[i], 1, 1.0f};
         }
     }
     allocLayerGrads(unembed);
     opt->groups[k++] = (param_group){unembed, 0, 1.0f};
-    opt->groups[k++] = (param_group){unembed, 1, 1.0f};
     return opt; // returns
 }
 

@@ -207,28 +207,17 @@ void saveTransformerModel(const char *filename, embedding *embed, transformer_ne
 
     fwrite(embed->weights->data, sizeof(float), embed->weights->rows * embed->weights->columns, f); // writes embed weights
 
-    fwrite(unembed->weights->data, sizeof(float), unembed->weights->rows * unembed->weights->columns, f); // writes unembed weights and biases
-    fwrite(unembed->biases->data, sizeof(float), unembed->biases->rows * unembed->biases->columns, f);
+    fwrite(unembed->weights->data, sizeof(float), unembed->weights->rows * unembed->weights->columns, f); // writes unembed weights
 
     for (int i = 0; i < net->num_blocks; i++) {
-        fwrite(net->blocks[i]->wq.weights->data, sizeof(float), net->blocks[i]->wq.weights->rows * net->blocks[i]->wq.weights->columns, f); // saves wq, wk, wv, wo and swiglu weights and biases
-        fwrite(net->blocks[i]->wq.biases->data, sizeof(float), net->blocks[i]->wq.biases->rows * net->blocks[i]->wq.biases->columns, f);
-
+        fwrite(net->blocks[i]->wq.weights->data, sizeof(float), net->blocks[i]->wq.weights->rows * net->blocks[i]->wq.weights->columns, f); // saves wq, wk, wv, wo and swiglu weights
         fwrite(net->blocks[i]->wk.weights->data, sizeof(float), net->blocks[i]->wk.weights->rows * net->blocks[i]->wk.weights->columns, f);
-        fwrite(net->blocks[i]->wk.biases->data, sizeof(float), net->blocks[i]->wk.biases->rows * net->blocks[i]->wk.biases->columns, f);
-
         fwrite(net->blocks[i]->wv.weights->data, sizeof(float), net->blocks[i]->wv.weights->rows * net->blocks[i]->wv.weights->columns, f);
-        fwrite(net->blocks[i]->wv.biases->data, sizeof(float), net->blocks[i]->wv.biases->rows * net->blocks[i]->wv.biases->columns, f);
-
         fwrite(net->blocks[i]->wo.weights->data, sizeof(float), net->blocks[i]->wo.weights->rows * net->blocks[i]->wo.weights->columns, f);
-        fwrite(net->blocks[i]->wo.biases->data, sizeof(float), net->blocks[i]->wo.biases->rows * net->blocks[i]->wo.biases->columns, f);
 
         fwrite(net->blocks[i]->ff_w_gate.weights->data, sizeof(float), net->blocks[i]->ff_w_gate.weights->rows * net->blocks[i]->ff_w_gate.weights->columns, f);
-        fwrite(net->blocks[i]->ff_w_gate.biases->data, sizeof(float), net->blocks[i]->ff_w_gate.biases->rows * net->blocks[i]->ff_w_gate.biases->columns, f);
         fwrite(net->blocks[i]->ff_w_up.weights->data, sizeof(float), net->blocks[i]->ff_w_up.weights->rows * net->blocks[i]->ff_w_up.weights->columns, f);
-        fwrite(net->blocks[i]->ff_w_up.biases->data, sizeof(float), net->blocks[i]->ff_w_up.biases->rows * net->blocks[i]->ff_w_up.biases->columns, f);
         fwrite(net->blocks[i]->ff_w_down.weights->data, sizeof(float), net->blocks[i]->ff_w_down.weights->rows * net->blocks[i]->ff_w_down.weights->columns, f);
-        fwrite(net->blocks[i]->ff_w_down.biases->data, sizeof(float), net->blocks[i]->ff_w_down.biases->rows * net->blocks[i]->ff_w_down.biases->columns, f);
     }
 
     fclose(f); // closes the file
@@ -243,28 +232,17 @@ void loadTransformerModel(const char *filename, embedding *embed, transformer_ne
 
     fread(embed->weights->data, sizeof(float), embed->weights->rows * embed->weights->columns, f); // reads embed weights
 
-    fread(unembed->weights->data, sizeof(float), unembed->weights->rows * unembed->weights->columns, f); // reads unembed weights and biases
-    fread(unembed->biases->data, sizeof(float), unembed->biases->rows * unembed->biases->columns, f);
+    fread(unembed->weights->data, sizeof(float), unembed->weights->rows * unembed->weights->columns, f); // reads unembed weights
 
     for (int i = 0; i < net->num_blocks; i++) {
-        fread(net->blocks[i]->wq.weights->data, sizeof(float), net->blocks[i]->wq.weights->rows * net->blocks[i]->wq.weights->columns, f); // reads wq, wk, wv, wo and feedforward weights and biases
-        fread(net->blocks[i]->wq.biases->data, sizeof(float), net->blocks[i]->wq.biases->rows * net->blocks[i]->wq.biases->columns, f);
-
+        fread(net->blocks[i]->wq.weights->data, sizeof(float), net->blocks[i]->wq.weights->rows * net->blocks[i]->wq.weights->columns, f); // reads wq, wk, wv, wo and feedforward weights
         fread(net->blocks[i]->wk.weights->data, sizeof(float), net->blocks[i]->wk.weights->rows * net->blocks[i]->wk.weights->columns, f);
-        fread(net->blocks[i]->wk.biases->data, sizeof(float), net->blocks[i]->wk.biases->rows * net->blocks[i]->wk.biases->columns, f);
-
         fread(net->blocks[i]->wv.weights->data, sizeof(float), net->blocks[i]->wv.weights->rows * net->blocks[i]->wv.weights->columns, f);
-        fread(net->blocks[i]->wv.biases->data, sizeof(float), net->blocks[i]->wv.biases->rows * net->blocks[i]->wv.biases->columns, f);
-
         fread(net->blocks[i]->wo.weights->data, sizeof(float), net->blocks[i]->wo.weights->rows * net->blocks[i]->wo.weights->columns, f);
-        fread(net->blocks[i]->wo.biases->data, sizeof(float), net->blocks[i]->wo.biases->rows * net->blocks[i]->wo.biases->columns, f);
 
         fread(net->blocks[i]->ff_w_gate.weights->data, sizeof(float), net->blocks[i]->ff_w_gate.weights->rows * net->blocks[i]->ff_w_gate.weights->columns, f);
-        fread(net->blocks[i]->ff_w_gate.biases->data, sizeof(float), net->blocks[i]->ff_w_gate.biases->rows * net->blocks[i]->ff_w_gate.biases->columns, f);
         fread(net->blocks[i]->ff_w_up.weights->data, sizeof(float), net->blocks[i]->ff_w_up.weights->rows * net->blocks[i]->ff_w_up.weights->columns, f);
-        fread(net->blocks[i]->ff_w_up.biases->data, sizeof(float), net->blocks[i]->ff_w_up.biases->rows * net->blocks[i]->ff_w_up.biases->columns, f);
         fread(net->blocks[i]->ff_w_down.weights->data, sizeof(float), net->blocks[i]->ff_w_down.weights->rows * net->blocks[i]->ff_w_down.weights->columns, f);
-        fread(net->blocks[i]->ff_w_down.biases->data, sizeof(float), net->blocks[i]->ff_w_down.biases->rows * net->blocks[i]->ff_w_down.biases->columns, f);
     }
 
     fclose(f); // closes the file

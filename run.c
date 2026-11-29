@@ -28,11 +28,10 @@ int main() {
     srand(47); // set random seed
 
     embedding *embed = createEmbedding(vocab_size, d_model); // model architecture stuffembedding stuff
-    transformer_network *net = createTransformerNetwork(num_blocks, d_model, hidden_size, relu); // creates the network
+    transformer_network *net = createTransformerNetwork(num_blocks, d_model, hidden_size); // creates the network
 
     layer unembed; // unembed things
     unembed.weights = newPersistentMatrix(d_model, vocab_size);
-    unembed.biases = newPersistentMatrix(1, vocab_size);
     unembed.activation = linear;
     unembed.weight_muon = NULL;
 

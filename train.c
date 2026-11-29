@@ -28,18 +28,17 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
 
     int vocab_size = 256 + num_merges, d_model = 128, num_blocks = 3, hidden_size = 256, seq_len = 16, stops = 500; // training variables and parameters
     float learning_rate = 0.01f; // also a training variable
+    float weight_decay = 0.1f; // this too
     srand(47);
 
     embedding *embed = createEmbedding(vocab_size, d_model); // time to make the model structure. no more tokenization for now
-    transformer_network *net = createTransformerNetwork(num_blocks, d_model, hidden_size, relu); // this is too, part of the structure
+    transformer_network *net = createTransformerNetwork(num_blocks, d_model, hidden_size); // this is too, part of the structure
 
     layer unembed;
     unembed.weights = newPersistentMatrix(d_model, vocab_size);
-    unembed.biases = newPersistentMatrix(1, vocab_size);
     unembed.activation = linear; // doesn't matter, unembeddingForward doesnt use activation
     unembed.weight_adam = NULL;
     unembed.weight_muon = createMuonState(unembed.weights);
-    unembed.bias_adam = createAdamState(unembed.biases);
 
     float scale = 1.0f / sqrtf(d_model);
     int i;
@@ -53,9 +52,8 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
     unembed.unpacked_weights = unpackWeights(unembed.packed_weights, unembed.scale, unembed.weights->rows, unembed.weights->columns);
 
     unembed.weight_grads = NULL; // buildOptimizer fills these in
-    unembed.bias_grads = NULL;
 
-    optimizer *opt = buildOptimizer(net, &unembed); // every weight and bias in the model, one registry
+    optimizer *opt = buildOptimizer(net, &unembed); // every weight in the model, one registry
 
     long file_size; // tokenization. time to set up bpe
     unsigned char *text_bytes = readFileToBytes("tinystories_0.5mb.txt", &file_size); // Read the file to bytes
@@ -117,9 +115,10 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
         }
 
         opt->lr = learning_rate; // the WSD schedule takes ownership of this line in a later commit
+        opt->wd = weight_decay;
         optimizerStep(opt); // one update pass for every parameter group. embedding still updates itself below, until the sparse embedding commit
 
-        embeddingBackward(embed, input_tokens, seq_len, current_grad, learning_rate); // Backward on embeddings. i forgot to do this
+        embeddingBackward(embed, input_tokens, seq_len, current_grad, learning_rate, weight_decay); // Backward on embeddings. i forgot to do this
 
         freeMatrix(output_grad); // Free the variables
         freeMatrix(current_grad); // the final gradient from the loop
