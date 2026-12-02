@@ -218,6 +218,9 @@ void saveTransformerModel(const char *filename, embedding *embed, transformer_ne
         fwrite(net->blocks[i]->ff_w_gate.weights->data, sizeof(float), net->blocks[i]->ff_w_gate.weights->rows * net->blocks[i]->ff_w_gate.weights->columns, f);
         fwrite(net->blocks[i]->ff_w_up.weights->data, sizeof(float), net->blocks[i]->ff_w_up.weights->rows * net->blocks[i]->ff_w_up.weights->columns, f);
         fwrite(net->blocks[i]->ff_w_down.weights->data, sizeof(float), net->blocks[i]->ff_w_down.weights->rows * net->blocks[i]->ff_w_down.weights->columns, f);
+
+        fwrite(net->blocks[i]->norm1_gain->data, sizeof(float), net->blocks[i]->norm1_gain->rows * net->blocks[i]->norm1_gain->columns, f); // norm gains
+        fwrite(net->blocks[i]->norm2_gain->data, sizeof(float), net->blocks[i]->norm2_gain->rows * net->blocks[i]->norm2_gain->columns, f);
     }
 
     fclose(f); // closes the file
@@ -243,6 +246,9 @@ void loadTransformerModel(const char *filename, embedding *embed, transformer_ne
         fread(net->blocks[i]->ff_w_gate.weights->data, sizeof(float), net->blocks[i]->ff_w_gate.weights->rows * net->blocks[i]->ff_w_gate.weights->columns, f);
         fread(net->blocks[i]->ff_w_up.weights->data, sizeof(float), net->blocks[i]->ff_w_up.weights->rows * net->blocks[i]->ff_w_up.weights->columns, f);
         fread(net->blocks[i]->ff_w_down.weights->data, sizeof(float), net->blocks[i]->ff_w_down.weights->rows * net->blocks[i]->ff_w_down.weights->columns, f);
+
+        fread(net->blocks[i]->norm1_gain->data, sizeof(float), net->blocks[i]->norm1_gain->rows * net->blocks[i]->norm1_gain->columns, f); // norm gains
+        fread(net->blocks[i]->norm2_gain->data, sizeof(float), net->blocks[i]->norm2_gain->rows * net->blocks[i]->norm2_gain->columns, f);
     }
 
     fclose(f); // closes the file

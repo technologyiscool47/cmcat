@@ -502,17 +502,25 @@ void requantizeLayer(layer *l) { // requantizes the masters into the bitnet pack
     }
 }
 
-typedef struct { // one set of parameters the optimizer owns, plus how to treat it
+typedef struct { // Three bomboclat structs in a row
     layer *owner; // the layer these parameters live in
     int is_bias; // 0 = the weight matrix, 1 = the bias row
     float lr_mult; // per group learning rate multiplier
 } param_group;
+
+typedef struct { // one learnable rmsnorm gain and its optimizer bits
+    matrix *gain; // 1 x d_model, starts at 1
+    matrix *grads; // filled by rmsNormGainGrad during backward
+    adam_state *adam; // adam state
+} norm_group; // alias
 
 typedef struct { // the whole optimizer: every parameter group in the model, in one place
     param_group *groups;
     int count;
     float lr; // base learning rate, set from the training loop every step
     float wd; // decoupled weight decay
+    norm_group *norms; // norm gains: adopt, no weight decay, no lr_mult
+    int norm_count;
 } optimizer;
 
 void weightDecay(matrix *w, float lr, float wd) { // decoupled weight decay, the muon way
@@ -534,6 +542,10 @@ void optimizerStep(optimizer *opt) { // THE update pass. dispatches every group 
             adamUpdate(l->weights, l->weight_grads, l->weight_adam, lr);
         }
         requantizeLayer(l); // keep the bitnet packing in sync with the masters
+    }
+    for (int n = 0; n < opt->norm_count; n++) { // norm gains: adopt, no weight decay, no lr_mult
+        norm_group *ng = &opt->norms[n];
+        adamUpdate(ng->gain, ng->grads, ng->adam, opt->lr);
     }
 }
 
@@ -716,12 +728,12 @@ matrix *layerNorm(matrix *m) { // new function. normalizes a matrix. named LAYER
     return out; // returns
 }
 
-matrix *rmsNorm(matrix *m) { // rmsnorm. much newer and faster than layernorm and does the same thing
+matrix *rmsNorm(matrix *m, matrix *gain) { // rmsnorm. much newer and faster than layernorm and does the same thing, now with learnable gain
     matrix *out = newMatrix(m->rows, m->columns); // output matrix
     int i, j; // loop variables
 
     for (i = 0; i < m->rows; i++) {
-        float ms = 0.0f;// Calculate the mean of squares
+        float ms = 0.0f; // Calculate the mean of squares
         for (j = 0; j < m->columns; j++) {
             float val = m->data[i * m->columns + j];
             ms += val * val;
@@ -730,8 +742,8 @@ matrix *rmsNorm(matrix *m) { // rmsnorm. much newer and faster than layernorm an
 
         float rms = sqrtf(ms + LN_EPSILON); // calculate the RMS (add epsilon for safety)
 
-        for (j = 0; j < m->columns; j++) { // Normalize
-            out->data[i * m->columns + j] = m->data[i * m->columns + j] / rms;
+        for (j = 0; j < m->columns; j++) { // Normalize, then scale by the gain
+            out->data[i * m->columns + j] = gain->data[j] * m->data[i * m->columns + j] / rms;
         }
     }
     return out; // returns
@@ -967,6 +979,12 @@ typedef struct { // We're doing transformers now
     layer ff_w_gate; // SwiGLU things
     layer ff_w_up;
     layer ff_w_down;
+    matrix *norm1_gain; // learnable rmsnorm gains, one weight per feature
+    matrix *norm1_gain_grads;
+    adam_state *norm1_gain_adam;
+    matrix *norm2_gain;
+    matrix *norm2_gain_grads;
+    adam_state *norm2_gain_adam;
 } transformer_block; // Alias
 
 transformer_block *createTransformerBlock(int input_size, int hidden_size) { // creates a transformer block. takes an input size and a hidden size
@@ -1015,7 +1033,8 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size) { // 
         block->wv.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale;
     }
 
-    quantizeAndPack(block->wq.weights, &block->wq.packed_weights, &block->wq.scale); // quantize loss
+    // quantize
+    quantizeAndPack(block->wq.weights, &block->wq.packed_weights, &block->wq.scale);
     block->wq.unpacked_weights = unpackWeights(block->wq.packed_weights, block->wq.scale, block->wq.weights->rows, block->wq.weights->columns); // unpack into cache
     quantizeAndPack(block->wk.weights, &block->wk.packed_weights, &block->wk.scale);
     block->wk.unpacked_weights = unpackWeights(block->wk.packed_weights, block->wk.scale, block->wk.weights->rows, block->wk.weights->columns);
@@ -1023,8 +1042,20 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size) { // 
     block->wv.unpacked_weights = unpackWeights(block->wv.packed_weights, block->wv.scale, block->wv.weights->rows, block->wv.weights->columns);
     quantizeAndPack(block->wo.weights, &block->wo.packed_weights, &block->wo.scale);
     block->wo.unpacked_weights = unpackWeights(block->wo.packed_weights, block->wo.scale, block->wo.weights->rows, block->wo.weights->columns);
-    // Swiglu
 
+    // learnable gains on both norms, start at 1. no rand() consumed here
+    block->norm1_gain = newPersistentMatrix(1, input_size);
+    block->norm2_gain = newPersistentMatrix(1, input_size);
+    block->norm1_gain_grads = newPersistentMatrix(1, input_size);
+    block->norm2_gain_grads = newPersistentMatrix(1, input_size);
+    block->norm1_gain_adam = createAdamState(block->norm1_gain);
+    block->norm2_gain_adam = createAdamState(block->norm2_gain);
+    for (int i = 0; i < input_size; i++) {
+        block->norm1_gain->data[i] = 1.0f;
+        block->norm2_gain->data[i] = 1.0f;
+    }
+
+    // Swiglu
     block->ff_w_gate.weights = newPersistentMatrix(input_size, hidden_size); // Gate layer (input_size -> hidden_size)
     block->ff_w_gate.activation = linear; // SiLU is applied manually later
     block->ff_w_gate.weight_adam = NULL;
@@ -1097,13 +1128,27 @@ void freeTransformerBlock(transformer_block *block) {
     freeLayer(&block->ff_w_up);
     freeLayer(&block->ff_w_down);
 
+    // free the norm gains
+    freePersistentMatrix(block->norm1_gain);
+    freePersistentMatrix(block->norm1_gain_grads);
+    freePersistentMatrix(block->norm1_gain_adam->m);
+    freePersistentMatrix(block->norm1_gain_adam->v);
+    freePersistentMatrix(block->norm1_gain_adam->g_prev);
+    free(block->norm1_gain_adam);
+    freePersistentMatrix(block->norm2_gain);
+    freePersistentMatrix(block->norm2_gain_grads);
+    freePersistentMatrix(block->norm2_gain_adam->m);
+    freePersistentMatrix(block->norm2_gain_adam->v);
+    freePersistentMatrix(block->norm2_gain_adam->g_prev);
+    free(block->norm2_gain_adam);
+
     free(block);
 }
 
 matrix *transformerForward(matrix *input, transformer_block *block, transformer_cache *cache) { // forward pass (which i HATE) on a transformer blocks. transformer caches make me sad
     cache->input = input; // saving input for backprop
 
-    cache->norm1 = rmsNorm(input); // attention OUTput
+    cache->norm1 = rmsNorm(input, block->norm1_gain); // norm 1
 
     cache->preact_q = newMatrix(cache->norm1->rows, block->wq.weights->columns); // making new matrices for the projections
     cache->preact_k = newMatrix(cache->norm1->rows, block->wk.weights->columns);
@@ -1121,7 +1166,7 @@ matrix *transformerForward(matrix *input, transformer_block *block, transformer_
 
     freeMatrix(proj_out);
 
-    cache->norm2 = rmsNorm(cache->after_attn); // norm 2
+    cache->norm2 = rmsNorm(cache->after_attn, block->norm2_gain); // norm 2
 
     cache->preact_gate = newMatrix(cache->norm2->rows, block->ff_w_gate.weights->columns); // SwiGLU forward
     cache->gate = forward(&block->ff_w_gate, cache->norm2, cache->preact_gate);
@@ -1271,14 +1316,16 @@ transformer_network *createTransformerNetwork(int num_blocks, int input_size, in
     return net; // returns the network
 }
 
-optimizer *buildOptimizer(transformer_network *net, layer *unembed) { // walks the model once and collects every weight into parameter groups
+optimizer *buildOptimizer(transformer_network *net, layer *unembed) { // walks the model once and collects every weight and norm gain into parameter groups
     int count = net->num_blocks * 7 + 1; // 7 layers per block, weights, no biases, plus the unembed weight
     optimizer *opt = malloc(sizeof(optimizer));
     opt->groups = malloc(count * sizeof(param_group));
     opt->count = count;
     opt->lr = 0.0f;
+    opt->norm_count = net->num_blocks * 2; // two gains per block
+    opt->norms = malloc(opt->norm_count * sizeof(norm_group));
 
-    int k = 0;
+    int k = 0, n = 0;
     for (int b = 0; b < net->num_blocks; b++) {
         transformer_block *blk = net->blocks[b];
         layer *layers[7] = {&blk->wq, &blk->wk, &blk->wv, &blk->wo, &blk->ff_w_gate, &blk->ff_w_up, &blk->ff_w_down};
@@ -1286,6 +1333,8 @@ optimizer *buildOptimizer(transformer_network *net, layer *unembed) { // walks t
             allocLayerGrads(layers[i]); // gradient buffers, written by backward(), consumed by optimizerStep()
             opt->groups[k++] = (param_group){layers[i], 0, 1.0f};
         }
+        opt->norms[n++] = (norm_group){blk->norm1_gain, blk->norm1_gain_grads, blk->norm1_gain_adam};
+        opt->norms[n++] = (norm_group){blk->norm2_gain, blk->norm2_gain_grads, blk->norm2_gain_adam};
     }
     allocLayerGrads(unembed);
     opt->groups[k++] = (param_group){unembed, 0, 1.0f};
@@ -1458,6 +1507,16 @@ void attentionBackward(matrix *Q, matrix *K, matrix *V, matrix *attn_out_grad, m
     *V_grad = v_g;
 }
 
+void rmsNormGainGrad(matrix *grad_out, matrix *normalized_out, matrix *gain, matrix *gain_grads) { // gain gradient. no comment
+    for (int j = 0; j < grad_out->columns; j++) {
+        float sum = 0.0f;
+        for (int i = 0; i < grad_out->rows; i++) {
+            sum += getVal(grad_out, i, j) * getVal(normalized_out, i, j) / gain->data[j];
+        }
+        gain_grads->data[j] = sum;
+    }
+}
+
 matrix *layerNormBackward(matrix *grad_out, matrix *normalized_out) { // layer normalization backward
     matrix *grad_in = newMatrix(grad_out->rows, grad_out->columns); // esoteric matrix creation
     int i, j;
@@ -1485,28 +1544,30 @@ matrix *layerNormBackward(matrix *grad_out, matrix *normalized_out) { // layer n
     return grad_in; // yay
 }
 
-matrix *rmsNormBackward(matrix *grad_out, matrix *normalized_out, matrix *original_input) { // backward for rmsnorm
+matrix *rmsNormBackward(matrix *grad_out, matrix *normalized_out, matrix *original_input, matrix *gain) { // backward for rmsnorm, gain folded in. the cache holds the POST-gain output
     matrix *grad_in = newMatrix(grad_out->rows, grad_out->columns); // grad in
     int i, j; // loop variablesdd
     int N = grad_out->columns; // N
 
     for (i = 0; i < grad_out->rows; i++) {
-        float ms = 0.0f; // Calculate the RMS of the normalized output
+        float ms = 0.0f; // Calculate the RMS of the original input
         for (j = 0; j < N; j++) {
-            float y = getVal(original_input, i, j);
-            ms += y * y;
+            float x = getVal(original_input, i, j);
+            ms += x * x;
         }
         ms /= N;
         float rms_inv = 1.0f / sqrtf(ms + LN_EPSILON); // do not delete the epsilon
 
-        float dot = 0.0f; // Calculate dot product of grad_out and normalized_out
+        float dot = 0.0f; // dot of the gained gradient with the pre-gain normalized output
         for (j = 0; j < N; j++) {
-            dot += getVal(grad_out, i, j) * getVal(normalized_out, i, j);
+            float dy = getVal(grad_out, i, j) * gain->data[j]; // dL/dy = gain * dL/dout
+            float y = getVal(normalized_out, i, j) / gain->data[j]; // pre-gain y = post-gain cache / gain
+            dot += dy * y;
         }
 
-        for (j = 0; j < N; j++) { // 3. Final gradient
-            float dy = getVal(grad_out, i, j);
-            float y = getVal(normalized_out, i, j);
+        for (j = 0; j < N; j++) { // Final gradient
+            float dy = getVal(grad_out, i, j) * gain->data[j];
+            float y = getVal(normalized_out, i, j) / gain->data[j];
             float dx = rms_inv * (dy - y * dot / N);
             setVal(grad_in, i, j, dx);
         }
@@ -1538,7 +1599,8 @@ matrix *transformerBackward(transformer_block *block, transformer_cache *cache, 
     freeMatrix(norm2_grad_from_gate);
     freeMatrix(norm2_grad_from_up);
 
-    matrix *after_attn_grad_from_ff = rmsNormBackward(norm2_out_grad, cache->norm2, cache->after_attn); // rmsnorm backward
+    matrix *after_attn_grad_from_ff = rmsNormBackward(norm2_out_grad, cache->norm2, cache->after_attn, block->norm2_gain); // rmsnorm backward
+    rmsNormGainGrad(norm2_out_grad, cache->norm2, block->norm2_gain, block->norm2_gain_grads);
     freeMatrix(norm2_out_grad); // Free the intermediate gradient
 
     matrix *after_attn_grad = addMatrix(output_grad, after_attn_grad_from_ff); // "residual split" for after attn
@@ -1567,7 +1629,8 @@ matrix *transformerBackward(transformer_block *block, transformer_cache *cache, 
     freeMatrix(norm1_grad_v);
     freeMatrix(norm1_grad_tmp);
 
-    matrix *input_grad_part2 = rmsNormBackward(norm1_grad, cache->norm1, cache->input); // rmsnorm backward
+    matrix *input_grad_part2 = rmsNormBackward(norm1_grad, cache->norm1, cache->input, block->norm1_gain); // rmsnorm backward
+    rmsNormGainGrad(norm1_grad, cache->norm1, block->norm1_gain, block->norm1_gain_grads);
     freeMatrix(norm1_grad);
 
     matrix *final_input_grad = addMatrix(after_attn_grad, input_grad_part2); // final residual addition
@@ -1582,7 +1645,7 @@ matrix *transformerForwardStep(matrix *input, transformer_block *block, kv_cache
     int d_model = input->columns; // mere integers
     int kv_dim = block->wk.weights->columns;
 
-    matrix *norm1 = rmsNorm(input); // RMSNorm
+    matrix *norm1 = rmsNorm(input, block->norm1_gain); // RMSNorm
 
     matrix *preact_q = newMatrix(1, block->wq.weights->columns); // qkv projections
     matrix *Q = forward(&block->wq, norm1, preact_q);
@@ -1645,7 +1708,7 @@ matrix *transformerForwardStep(matrix *input, transformer_block *block, kv_cache
     matrix *after_attn = addMatrix(input, proj_out); // residual add
     freeMatrix(proj_out);
 
-    matrix *norm2 = rmsNorm(after_attn); // swiglu
+    matrix *norm2 = rmsNorm(after_attn, block->norm2_gain); // swiglu
     matrix *preact_gate = newMatrix(1, block->ff_w_gate.weights->columns);
     matrix *gate = forward(&block->ff_w_gate, norm2, preact_gate);
     for (int i = 0; i < gate->rows * gate->columns; i++) gate->data[i] = silu(gate->data[i]);

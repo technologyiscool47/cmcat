@@ -133,6 +133,7 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
         freeMatrix(embed_out);
         freeMatrix(logits);
     }
+    free(opt->norms); // norm gains too
     free(opt->groups); // done training, clean up the optimizer registry
     free(opt);
     saveTransformerModel("model.bin", embed, net, &unembed);
