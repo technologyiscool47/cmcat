@@ -43,7 +43,7 @@ int main(){ // main training loop. as of now train.c is mostly a test, it isnt w
     float scale = 1.0f / sqrtf(d_model);
     int i;
     for (i = 0; i < d_model * vocab_size; i++) { // randomize weights
-        unembed.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale;
+        unembed.weights->data[i] = randn() * scale * 0.57735027f;
     }
 
     unembed.packed_weights = NULL;

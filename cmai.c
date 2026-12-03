@@ -987,6 +987,21 @@ typedef struct { // We're doing transformers now
     adam_state *norm2_gain_adam;
 } transformer_block; // Alias
 
+float randn(void) { // pair-cached standard normal via box-muller
+    static float spare = 0.0f; // the second box-muller value from the previous call
+    static int has_spare = 0;
+    if (has_spare) { // a match made in heaven
+        has_spare = 0;
+        return spare;
+    }
+    float u1 = ((float)rand() / RAND_MAX) + 1e-7f; // keep off zero
+    float u2 = ((float)rand() / RAND_MAX);
+    float mag = sqrtf(-2.0f * logf(u1));
+    spare = mag * sinf(6.2831853f * u2); // cache the partner
+    has_spare = 1;
+    return mag * cosf(6.2831853f * u2);
+}
+
 transformer_block *createTransformerBlock(int input_size, int hidden_size) { // creates a transformer block. takes an input size and a hidden size
     transformer_block *block = calloc(1, sizeof(transformer_block)); // allocates the block
     if (block == NULL) return NULL;
@@ -1023,14 +1038,14 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size) { // 
     int i;
     // Randomize wq and wo
     for (i = 0; i < block->wq.weights->rows * block->wq.weights->columns; i++) {
-        block->wq.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale;
-        block->wo.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale;
+        block->wq.weights->data[i] = randn() * scale * 0.57735027f;
+        block->wo.weights->data[i] = randn() * scale * 0.57735027f;
     }
 
     // Randomize wk and wv
     for (i = 0; i < block->wk.weights->rows * block->wk.weights->columns; i++) {
-        block->wk.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale;
-        block->wv.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale;
+        block->wk.weights->data[i] = randn() * scale * 0.57735027f;
+        block->wv.weights->data[i] = randn() * scale * 0.57735027f;
     }
 
     // quantize
@@ -1062,7 +1077,7 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size) { // 
     block->ff_w_gate.weight_muon = createMuonState(block->ff_w_gate.weights);
     float scale_gate = 1.0f / sqrtf(input_size);
     for (int i = 0; i < input_size * hidden_size; i++) {
-        block->ff_w_gate.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale_gate;
+        block->ff_w_gate.weights->data[i] = randn() * scale * 0.57735027f;
     }
     quantizeAndPack(block->ff_w_gate.weights, &block->ff_w_gate.packed_weights, &block->ff_w_gate.scale);
     block->ff_w_gate.unpacked_weights = unpackWeights(block->ff_w_gate.packed_weights, block->ff_w_gate.scale, block->ff_w_gate.weights->rows, block->ff_w_gate.weights->columns);
@@ -1073,7 +1088,7 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size) { // 
     block->ff_w_up.weight_muon = createMuonState(block->ff_w_up.weights);
     float scale_up = 1.0f / sqrtf(input_size);
     for (int i = 0; i < input_size * hidden_size; i++) {
-        block->ff_w_up.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale_up;
+        block->ff_w_up.weights->data[i] = randn() * scale * 0.57735027f;
     }
     quantizeAndPack(block->ff_w_up.weights, &block->ff_w_up.packed_weights, &block->ff_w_up.scale);
     block->ff_w_up.unpacked_weights = unpackWeights(block->ff_w_up.packed_weights, block->ff_w_up.scale, block->ff_w_up.weights->rows, block->ff_w_up.weights->columns);
@@ -1084,7 +1099,7 @@ transformer_block *createTransformerBlock(int input_size, int hidden_size) { // 
     block->ff_w_down.weight_muon = createMuonState(block->ff_w_down.weights);
     float scale_down = 1.0f / sqrtf(hidden_size);
     for (int i = 0; i < hidden_size * input_size; i++) {
-        block->ff_w_down.weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale_down;
+        block->ff_w_down.weights->data[i] = randn() * scale * 0.57735027f;
     }
     quantizeAndPack(block->ff_w_down.weights, &block->ff_w_down.packed_weights, &block->ff_w_down.scale);
     block->ff_w_down.unpacked_weights = unpackWeights(block->ff_w_down.packed_weights, block->ff_w_down.scale, block->ff_w_down.weights->rows, block->ff_w_down.weights->columns);
@@ -1209,7 +1224,7 @@ embedding *createEmbedding(int vocab_size, int embedding_dim) { // new function,
 
     int i; // i
     for (i = 0; i < vocab_size * embedding_dim; i++) { // for loop
-        e->weights->data[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * scale; // randomizes dimensions
+        e->weights->data[i] = randn() * scale * 0.57735027f; // randomizes dimensions
     }
 
     return e; // returns e
